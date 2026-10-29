@@ -5,86 +5,89 @@
       type(PoisFFT_Solver3D_nonuniform_Z), intent(inout) :: D
       real(RP), intent(out) :: Phi(:,:,:)
       real(RP), intent(in)  :: RHS(:,:,:)
-      integer :: i, j, k
-      integer :: tid      !thread id
-      real(RP) :: lam
-      
-      tid = 1
+
+      call transform_xy(forward=.true.)
+
+      call solve_z
+
+      call transform_xy(forward=.false.)
+
+    contains
+
+      !RHS to D%cwork when forward, D%cwork to Phi normalized when backward
+      subroutine transform_xy(forward)
+        logical, intent(in) :: forward
+        integer :: k
+        integer :: tid      !thread id
+
+        if (D%ny==D%gny) then
+          !$omp parallel private(tid,k)
+          tid = 1
+          !$ tid = omp_get_thread_num()+1
+
+          !$omp do
+          do k = 1, D%nz
+            if (forward) then
+              D%Solvers2D(tid)%cwork = RHS(:,:,k)
+
+              call Execute(D%Solvers2D(tid)%forward,D%Solvers2D(tid)%cwork)
+
+              D%cwork(:,:,k) = D%Solvers2D(tid)%cwork
+            else
+              D%Solvers2D(tid)%cwork = D%cwork(:,:,k)
+
+              call Execute(D%Solvers2D(tid)%backward,D%Solvers2D(tid)%cwork)
+
+              Phi(:,:,k) = real(D%Solvers2D(tid)%cwork, kind=RP) / (D%norm_factor)
+            end if
+          end do
+          !$omp end do
+          !$omp end parallel
 #ifdef MPI
-      do k = 1, D%nz
-          D%Solvers2D(tid)%cwork = RHS(:,:,k)
+        else
+          !y distributed, the distributed plan executed for each plane
+          do k = 1, D%nz
+            if (forward) then
+              D%Solvers2D(1)%cwork = RHS(:,:,k)
 
-          call Execute_MPI(D%Solvers2D(tid)%forward, D%Solvers2D(tid)%cwork)
+              call Execute_MPI(D%Solvers2D(1)%forward, D%Solvers2D(1)%cwork)
 
-          D%cwork(:,:,k) = D%Solvers2D(tid)%cwork
-      end do
+              D%cwork(:,:,k) = D%Solvers2D(1)%cwork
+            else
+              D%Solvers2D(1)%cwork = D%cwork(:,:,k)
 
-      if (D%Solvers1D(3)%mpi_transpose_needed) then
-        call solve_tridiagonal_1d_complex_z_cwork(D%Solvers1D(3), D)
-      else
-        !$omp do private(lam)
+              call Execute_MPI(D%Solvers2D(1)%backward, D%Solvers2D(1)%cwork)
+
+              Phi(:,:,k) = real(D%Solvers2D(1)%cwork, kind=RP) / (D%norm_factor)
+            end if
+          end do
+#endif
+        end if
+      end subroutine transform_xy
+
+      subroutine solve_z
+        integer :: i, j
+        real(RP) :: lam
+
+#ifdef MPI
+        if (D%Solvers1D(3)%mpi_transpose_needed) then
+          call solve_tridiagonal_1d_complex_z_cwork(D%Solvers1D(3), D)
+          return
+        end if
+#endif
+        !$omp parallel do private(i,j,lam) collapse(2)
         do j = 1, D%ny
           do i = 1, D%nx
-            lam = D%denomx(i) + D%denomy(j)
+            lam = D%denomx(i) + D%denomy(j) 
             if (lam==0 .and. all(D%BCs(5:6)==PoisFFT_NeumannStag)) then
-              call solve_tridiag(1._RP, 0._RP, lam, D%cwork(i,j,:))
-            else
+              call solve_tridiag(D%mat_b(1), 0._RP, lam, D%cwork(i,j,:))
+            else          
               call solve_tridiag(D%mat_b(1), D%mat_c(1), lam, D%cwork(i,j,:))
             end if
           end do
-        end do
-        !$omp end do
-      endif
-
-      do k = 1, D%nz
-          D%Solvers2D(tid)%cwork = D%cwork(:,:,k)
-
-          call Execute_MPI(D%Solvers2D(tid)%backward, D%Solvers2D(tid)%cwork)
-
-          Phi(:,:,k) = real(D%Solvers2D(tid)%cwork, kind=RP) / (D%norm_factor)
-      end do
-
-
-#else
-
-      !$omp parallel private(tid,i,j,k)
-      !$ tid = omp_get_thread_num()+1
-
-      !$omp do
-      do k = 1, D%nz
-          D%Solvers2D(tid)%cwork = RHS(:,:,k)
-
-          call Execute(D%Solvers2D(tid)%forward,D%Solvers2D(tid)%cwork)
-          
-          D%cwork(:,:,k) = D%Solvers2D(tid)%cwork
-      end do
-      !$omp end do
-
-      !$omp do private(lam)
-      do j = 1, D%ny
-        do i = 1, D%nx
-          lam = D%denomx(i) + D%denomy(j) 
-          if (lam==0 .and. all(D%BCs(5:6)==PoisFFT_NeumannStag)) then
-            call solve_tridiag(D%mat_b(1), 0._RP, lam, D%cwork(i,j,:))
-          else          
-            call solve_tridiag(D%mat_b(1), D%mat_c(1), lam, D%cwork(i,j,:))
-          end if
-        end do
-      end do      
-      !$omp end do
-
-      !$omp do
-      do k = 1, D%nz
-          D%Solvers2D(tid)%cwork = D%cwork(:,:,k)
-          
-          call Execute(D%Solvers2D(tid)%backward,D%Solvers2D(tid)%cwork)          
-          
-          Phi(:,:,k) = real(D%Solvers2D(tid)%cwork, kind=RP) / (D%norm_factor)
-      end do
-      !$omp end do
-      !$omp end parallel
-#endif
-    contains
+        end do      
+        !$omp end parallel do
+      end subroutine solve_z
     
 
       subroutine solve_tridiag(b1, c1, lambdas, x)
@@ -132,24 +135,77 @@
       type(PoisFFT_Solver3D_nonuniform_Z), intent(inout) :: D
       real(RP), intent(out) :: Phi(:,:,:)
       real(RP), intent(in)  :: RHS(:,:,:)
-      integer :: i, j, k
-      integer :: tid      !thread id
-      real(RP) :: lam
-      
-      tid = 1
+
+      call transform_xy(forward=.true.)
+
+      call solve_z
+
+      call transform_xy(forward=.false.)
+
+    contains
+
+      !RHS to Phi when forward, Phi to Phi normalized when backward
+      subroutine transform_xy(forward)
+        logical, intent(in) :: forward
+        integer :: k
+        integer :: tid      !thread id
+
+        if (D%ny==D%gny) then
+          !$omp parallel private(tid,k)
+          tid = 1
+          !$ tid = omp_get_thread_num()+1
+
+          !$omp do
+          do k = 1, D%nz
+            if (forward) then
+              D%Solvers2D(tid)%rwork = RHS(:,:,k)
+
+              call Execute(D%Solvers2D(tid)%forward,D%Solvers2D(tid)%rwork)
+
+              Phi(:,:,k) = D%Solvers2D(tid)%rwork
+            else
+              D%Solvers2D(tid)%rwork = Phi(:,:,k)
+
+              call Execute(D%Solvers2D(tid)%backward,D%Solvers2D(tid)%rwork)
+
+              Phi(:,:,k) = D%Solvers2D(tid)%rwork / (D%norm_factor)
+            end if
+          end do
+          !$omp end do
+          !$omp end parallel
 #ifdef MPI
-      do k = 1, D%nz
-          D%Solvers2D(tid)%rwork = RHS(:,:,k)
+        else
+          !y distributed, the distributed plan executed for each plane
+          do k = 1, D%nz
+            if (forward) then
+              D%Solvers2D(1)%rwork = RHS(:,:,k)
 
-          call Execute_MPI(D%Solvers2D(tid)%forward)
-          
-          Phi(:,:,k) = D%Solvers2D(tid)%rwork
-      end do
+              call Execute_MPI(D%Solvers2D(1)%forward)
 
-      if (D%Solvers1D(3)%mpi_transpose_needed) then
-        call solve_tridiagonal_1d_real_z(D%Solvers1D(3), D, Phi)
-      else
-        !$omp parallel do private(lam) collapse(2)
+              Phi(:,:,k) = D%Solvers2D(1)%rwork
+            else
+              D%Solvers2D(1)%rwork = Phi(:,:,k)
+
+              call Execute_MPI(D%Solvers2D(1)%backward)
+
+              Phi(:,:,k) = D%Solvers2D(1)%rwork / (D%norm_factor)
+            end if
+          end do
+#endif
+        end if
+      end subroutine transform_xy
+
+      subroutine solve_z
+        integer :: i, j
+        real(RP) :: lam
+
+#ifdef MPI
+        if (D%Solvers1D(3)%mpi_transpose_needed) then
+          call solve_tridiagonal_1d_real_z(D%Solvers1D(3), D, Phi)
+          return
+        end if
+#endif
+        !$omp parallel do private(i,j,lam) collapse(2)
         do j = 1, D%ny
           do i = 1, D%nx
             lam = D%denomx(i) + D%denomy(j)
@@ -161,57 +217,7 @@
           end do
         end do      
         !$omp end parallel do
-      end if
-
-      do k = 1, D%nz
-          D%Solvers2D(tid)%rwork = Phi(:,:,k)
-          
-          call Execute_MPI(D%Solvers2D(tid)%backward)
-          
-          Phi(:,:,k) = real(D%Solvers2D(tid)%rwork, kind=RP) / (D%norm_factor)
-      end do
-      
-      
-#else
-
-      !$omp parallel private(tid,i,j,k)
-      !$ tid = omp_get_thread_num()+1
-
-      !$omp do
-      do k = 1, D%nz
-          D%Solvers2D(tid)%rwork = RHS(:,:,k)
-
-          call Execute(D%Solvers2D(tid)%forward,D%Solvers2D(tid)%rwork)
-          
-          Phi(:,:,k) = D%Solvers2D(tid)%rwork
-      end do
-      !$omp end do
-
-      !$omp do private(lam) collapse(2)
-      do j = 1, D%ny
-        do i = 1, D%nx
-          lam = D%denomx(i) + D%denomy(j)
-          if (lam==0 .and. all(D%BCs(5:6)==PoisFFT_NeumannStag)) then
-            call solve_tridiag(D%mat_b(1), 0._RP, lam, Phi(i,j,:))
-          else          
-            call solve_tridiag(D%mat_b(1), D%mat_c(1), lam, Phi(i,j,:))
-          end if
-        end do
-      end do      
-      !$omp end do
-
-      !$omp do
-      do k = 1, D%nz
-          D%Solvers2D(tid)%rwork = Phi(:,:,k)
-          
-          call Execute(D%Solvers2D(tid)%backward,D%Solvers2D(tid)%rwork)
-          
-          Phi(:,:,k) = real(D%Solvers2D(tid)%rwork, kind=RP) / (D%norm_factor)
-      end do
-      !$omp end do
-      !$omp end parallel
-#endif
-    contains
+      end subroutine solve_z
     
 
       subroutine solve_tridiag(b1, c1, lambdas, x)

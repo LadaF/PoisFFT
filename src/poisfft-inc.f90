@@ -1684,7 +1684,6 @@
       type(PoisFFT_Solver3D_nonuniform_z), intent(inout) :: D
       integer,      intent(out), optional :: ierr
       character(*), intent(out), optional :: errmsg
-      integer :: real_forw, real_back
       integer :: real_forw_xy(2), real_back_xy(2)
       integer :: i, n
       !$omp parallel
@@ -1743,43 +1742,14 @@
       if (D%nthreads>1) call PoisFFT_InitThreads(1)
 #endif
 
+      !With the x-y planes local, the planes are transformed by many threads
+      !at once, each with its own serial plan. Under MPI with y distributed,
+      !one distributed plan transforms the planes one by one.
       if (all(D%BCs(1:4)==PoisFFT_Periodic)) then
 
-#ifdef MPI
         call allocate_fftw_complex(D)
-        
-        allocate(D%Solvers1D(3:2+D%nthreads))
 
-        D%Solvers1D(3) = PoisFFT_Solver1D_From3D(D,3)
-
-        call allocate_fftw_real(D%Solvers1D(3))
-
-        real_forw = real_transform_type_forward(D%BCs(5:6))
-        real_back = real_transform_type_backward(D%BCs(5:6))
-        D%Solvers1D(3)%forward = PoisFFT_Plan1D(D%Solvers1D(3), [real_forw, real_forw])
-        D%Solvers1D(3)%backward = PoisFFT_Plan1D(D%Solvers1D(3), [real_back, real_back])
-
-        do i = 4, 2+D%nthreads
-          D%Solvers1D(i) = D%Solvers1D(3)
-          D%Solvers1D(i)%forward%planowner = .false.
-          D%Solvers1D(i)%backward%planowner = .false.
-          call allocate_fftw_real(D%Solvers1D(i))
-        end do
-
-        if (D%ny<D%gny) then
-          if (D%nthreads>1) call PoisFFT_PFFT_InitThreads(D%nthreads)
-
-          allocate(D%Solvers2D(1))
-
-          D%Solvers2D(1) = PoisFFT_Solver2D_From3D(D, 3)
-
-          call allocate_fftw_complex(D%Solvers2D(1))
-
-          D%Solvers2D(1)%forward = PoisFFT_Plan2D(D%Solvers2D(1), [FFT_Complex, FFTW_FORWARD])
-          D%Solvers2D(1)%backward = PoisFFT_Plan2D(D%Solvers2D(1), [FFT_Complex, FFTW_BACKWARD])
-
-          
-        else
+        if (D%ny==D%gny) then
           allocate(D%Solvers2D(D%nthreads))
 
           D%Solvers2D(1) = PoisFFT_Solver2D_From3D(D,3)
@@ -1789,7 +1759,6 @@
           D%Solvers2D(1)%forward = PoisFFT_Plan2D(D%Solvers2D(1), &
                                                   [FFT_Complex, FFTW_FORWARD], &
                                                   distributed=.false.)
-
           D%Solvers2D(1)%backward = PoisFFT_Plan2D(D%Solvers2D(1), &
                                                    [FFT_Complex, FFTW_BACKWARD], &
                                                    distributed=.false.)
@@ -1801,67 +1770,71 @@
 
             call allocate_fftw_complex(D%Solvers2D(i))
           end do
+        else
+#ifdef MPI
+          if (D%nthreads>1) call PoisFFT_PFFT_InitThreads(D%nthreads)
 
+          allocate(D%Solvers2D(1))
+
+          D%Solvers2D(1) = PoisFFT_Solver2D_From3D(D,3)
+
+          call allocate_fftw_complex(D%Solvers2D(1))
+
+          D%Solvers2D(1)%forward = PoisFFT_Plan2D(D%Solvers2D(1), [FFT_Complex, FFTW_FORWARD])
+          D%Solvers2D(1)%backward = PoisFFT_Plan2D(D%Solvers2D(1), [FFT_Complex, FFTW_BACKWARD])
+#endif
         end if
 
+        allocate(D%Solvers1D(3))
+        D%Solvers1D(3) = PoisFFT_Solver1D_From3D(D,3)
+
+#ifdef MPI
         call Init_MPI_Buffers(D, 3, complex=.true.)
-
-#else
-
-        call allocate_fftw_complex(D)
-
-        allocate(D%Solvers1D(D%nthreads))
-
-        allocate(D%Solvers2D(D%nthreads))
-
-        D%Solvers2D(1) = PoisFFT_Solver2D_From3D(D,3)
-
-        call allocate_fftw_complex(D%Solvers2D(1))
-
-        D%Solvers2D(1)%forward = PoisFFT_Plan2D(D%Solvers2D(1), [FFT_Complex, FFTW_FORWARD])
-        D%Solvers2D(1)%backward = PoisFFT_Plan2D(D%Solvers2D(1), [FFT_Complex, FFTW_BACKWARD])
-
-        do i = 2, D%nthreads
-          D%Solvers2D(i) = D%Solvers2D(1)
-          D%Solvers2D(i)%forward%planowner = .false.
-          D%Solvers2D(i)%backward%planowner = .false.
-
-          call allocate_fftw_complex(D%Solvers2D(i))
-        end do
-
-!MPI
 #endif
 
       else
         !any other combination in x and y
 
-#ifdef MPI               
-        if (D%nthreads>1) call PoisFFT_PFFT_InitThreads(D%nthreads)
-#endif
         !the kinds in the C order of dimensions: y, x
         real_forw_xy = [real_transform_type_forward(D%BCs(3:4)), &
                         real_transform_type_forward(D%BCs(1:2))]
         real_back_xy = [real_transform_type_backward(D%BCs(3:4)), &
                         real_transform_type_backward(D%BCs(1:2))]
 
-        allocate(D%Solvers2D(D%nthreads))
+        if (D%ny==D%gny) then
+          allocate(D%Solvers2D(D%nthreads))
 
-        D%Solvers2D(1) = PoisFFT_Solver2D_From3D(D,3)
+          D%Solvers2D(1) = PoisFFT_Solver2D_From3D(D,3)
 
-        call allocate_fftw_real(D%Solvers2D(1))
+          call allocate_fftw_real(D%Solvers2D(1))
 
-        D%Solvers2D(1)%forward = PoisFFT_Plan2D(D%Solvers2D(1), real_forw_xy)
-        D%Solvers2D(1)%backward = PoisFFT_Plan2D(D%Solvers2D(1), real_back_xy)
+          D%Solvers2D(1)%forward = PoisFFT_Plan2D(D%Solvers2D(1), real_forw_xy, &
+                                                  distributed=.false.)
+          D%Solvers2D(1)%backward = PoisFFT_Plan2D(D%Solvers2D(1), real_back_xy, &
+                                                   distributed=.false.)
 
-        do i=2,D%nthreads
-          D%Solvers2D(i) = D%Solvers2D(1)
-          D%Solvers2D(i)%forward%planowner = .false.
-          D%Solvers2D(i)%backward%planowner = .false.
+          do i = 2, D%nthreads
+            D%Solvers2D(i) = D%Solvers2D(1)
+            D%Solvers2D(i)%forward%planowner = .false.
+            D%Solvers2D(i)%backward%planowner = .false.
 
-          call allocate_fftw_real(D%Solvers2D(i))
+            call allocate_fftw_real(D%Solvers2D(i))
+          end do
+        else
+#ifdef MPI
+          if (D%nthreads>1) call PoisFFT_PFFT_InitThreads(D%nthreads)
 
-        end do
-        
+          allocate(D%Solvers2D(1))
+
+          D%Solvers2D(1) = PoisFFT_Solver2D_From3D(D,3)
+
+          call allocate_fftw_real(D%Solvers2D(1))
+
+          D%Solvers2D(1)%forward = PoisFFT_Plan2D(D%Solvers2D(1), real_forw_xy)
+          D%Solvers2D(1)%backward = PoisFFT_Plan2D(D%Solvers2D(1), real_back_xy)
+#endif
+        end if
+
         allocate(D%Solvers1D(3))
         D%Solvers1D(3) = PoisFFT_Solver1D_From3D(D,3)
 
